@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"time"
@@ -20,13 +21,23 @@ import (
 )
 
 const (
-	apiURL              = "https://www.withny.fun/api"
-	sessionURL          = apiURL + "/auth/session"
-	csrfURL             = apiURL + "/auth/csrf"
+	apiURL = "https://www.withny.fun/api"
+	// meURL replaces the old NextAuth /auth/session + /auth/csrf endpoints.
+	// Withny now answers {"user": {...}} when the session cookie is valid and 401 otherwise.
+	meURL               = apiURL + "/auth/me"
 	userURL             = apiURL + "/user"
 	streamsURL          = apiURL + "/streams"
 	streamsWithRoomsURL = apiURL + "/streams/with-rooms"
 	streamPlaybackURL   = streamsURL + "/%s/playback-url"
+
+	// sessionCookieName is the cookie that holds the login session.
+	// Copy its value from the browser (DevTools > Application > Cookies) into sessionToken.
+	sessionCookieName = "__Host-withny.sid"
+
+	// cookieSessionMarker is stored as AccessToken. The new Withny API has no access token
+	// (the cookie is the credential), but the credentials cache refuses to store an empty one.
+	// It is never sent as a bearer token.
+	cookieSessionMarker = "cookie-session"
 )
 
 // maintenanceKeyword is used to check if the API is actually in maintenance.
@@ -179,6 +190,13 @@ func NewClient(
 	if reader == nil {
 		log.Panic().Msg("no credentials reader provided")
 	}
+	if client.Jar == nil {
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			log.Panic().Err(err).Msg("failed to create cookie jar")
+		}
+		client.Jar = jar
+	}
 	opts := &ClientOptions{}
 	for _, o := range opt {
 		o(opts)
@@ -201,10 +219,14 @@ func NewClient(
 		credentialsCache:                   cache,
 		clearCredentialCacheOnFailureAfter: opts.clearCredentialCacheOnFailureAfter,
 		userAgent:                          opts.userAgent,
+		loginRetryDelay:                    opts.loginRetryDelay,
 	}
 }
 
 // NewAuthRequestWithContext creates a new authenticated request with the given context.
+//
+// Authentication is done by the session cookie stored in the client's cookie jar
+// (set by RefreshSession). A bearer token is only added if one is cached.
 func (c *Client) NewAuthRequestWithContext(
 	ctx context.Context,
 	method, url string,
@@ -215,17 +237,10 @@ func (c *Client) NewAuthRequestWithContext(
 		log.Err(err).Msg("failed to create request")
 		return nil, err
 	}
-	creds, err := c.credentialsCache.Get()
-	if err != nil {
-		log.Err(err).Msg("failed to get cached credentials")
-		return nil, fmt.Errorf("failed to get cached credentials: %w", err)
+	if creds, err := c.credentialsCache.Get(); err == nil && creds.AccessToken != "" &&
+		creds.AccessToken != cookieSessionMarker {
+		req.Header.Set("Authorization", "Bearer "+creds.AccessToken)
 	}
-	if creds.AccessToken == "" {
-		panic(
-			"NewAuthRequestWithContext was called when accesstoken was empty! Call the developer!",
-		)
-	}
-	req.Header.Set("Authorization", "Bearer "+creds.AccessToken)
 	req.Header.Set("User-Agent", c.userAgent)
 	return req, nil
 }
@@ -478,69 +493,48 @@ func (c *Client) GetStreams(
 	return parsed, err
 }
 
-// fetchCSRF fetches the CSRF value.
-func (c *Client) fetchCSRF(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodGet,
-		csrfURL,
-		nil,
-	)
-	if err != nil {
-		panic(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("User-Agent", c.userAgent)
-
-	resp, err := c.Do(req)
-	if err != nil {
-		panic(err)
-	}
-	defer resp.Body.Close()
-
-	// Check the response
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
-
-	// Uses the cookie jar for further request.
-
-	return nil
-}
-
-// recycleSession will login with the given sessionToken.
+// recycleSession will login with the given session cookie value.
+//
+// The cookie is placed in the jar, validated against /auth/me, and, if the server
+// rotated it, the new value is returned so it can be cached.
 func (c *Client) recycleSession(
 	ctx context.Context,
 	sessionToken string,
 ) (Credentials, error) {
 	log.Info().Msg("refreshing session")
 
-	if err := c.fetchCSRF(ctx); err != nil {
-		return Credentials{}, fmt.Errorf("failed to fetch CSRF: %w", err)
+	apiU, err := url.Parse(apiURL)
+	if err != nil {
+		panic(err)
 	}
+	c.Jar.SetCookies(apiU, []*http.Cookie{{
+		Name:     sessionCookieName,
+		Value:    sessionToken,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+	}})
 
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodGet,
-		sessionURL,
+		meURL,
 		nil,
 	)
 	if err != nil {
 		panic(err)
 	}
-	req.Header.Add("Cookie", "__Secure-next-auth.session-token="+sessionToken)
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
 
 	log := log.With().
 		Str("method", "GET").
-		Str("url", sessionURL).
+		Str("url", meURL).
 		Logger()
 
 	res, err := c.Do(req)
 	if err != nil {
-		log.Err(err).Msg("failed to refresh token")
+		log.Err(err).Msg("failed to refresh session")
 		return Credentials{}, err
 	}
 	defer res.Body.Close()
@@ -553,17 +547,16 @@ func (c *Client) recycleSession(
 
 	if res.StatusCode != http.StatusOK {
 		if res.StatusCode == http.StatusUnauthorized {
-			log.Err(err).
+			log.Error().
 				Str("response", string(body)).
 				Int("status", res.StatusCode).
-				Str("sessionToken", sessionToken).
-				Msg("unexpected status code (refresh token is already used?)")
+				Msg("session cookie rejected (expired, logged out or wrong cookie?)")
+			return Credentials{}, UnauthorizedError{Body: string(body)}
 		}
 		err := fmt.Errorf("unexpected status code: %d", res.StatusCode)
 		log.Err(err).
 			Str("response", string(body)).
 			Int("status", res.StatusCode).
-			Str("sessionToken", sessionToken).
 			Msg("unexpected status code")
 		if res.StatusCode >= http.StatusInternalServerError {
 			return Credentials{}, HTTPError{
@@ -579,41 +572,35 @@ func (c *Client) recycleSession(
 	if err := mapMaintenanceToHTTPError(req.URL.String(), req.Method, string(body)); err != nil {
 		return Credentials{}, err
 	}
-	var sr SessionResponse
-	if err := json.Unmarshal(body, &sr); err != nil {
+
+	var me struct {
+		User json.RawMessage `json:"user"`
+	}
+	if err := json.Unmarshal(body, &me); err != nil {
 		log.Err(err).
 			Str("raw_message", string(body)).
 			Msg("failed to decode JSON")
+		return Credentials{}, fmt.Errorf("failed to decode /auth/me response: %w", err)
+	}
+	if len(me.User) == 0 || string(me.User) == "null" {
 		return Credentials{}, fmt.Errorf(
-			"failed to decode login (with refresh token) response: %w",
-			err,
+			"no user in /auth/me response, session cookie is invalid, please fetch a new %s from your browser cookies",
+			sessionCookieName,
 		)
 	}
 
-	// Get new session token
-	var newSessionToken string
+	// The server may rotate the cookie. Keep the latest value.
+	newSessionToken := sessionToken
 	for _, cookie := range res.Cookies() {
-		if cookie.Name == "__Secure-next-auth.session-token" {
+		if cookie.Name == sessionCookieName && cookie.Value != "" && cookie.MaxAge >= 0 {
 			newSessionToken = cookie.Value
 		}
 	}
-	if newSessionToken == "" {
-		return Credentials{}, fmt.Errorf("no session token found")
-	}
 
-	if sr.AccessToken == "" {
-		return Credentials{}, fmt.Errorf(
-			"no access token found, session token is invalid, please fetch a new one from your browser cookies",
-		)
-	}
-
-	// Validate
-	var claims Claims
-	_, _, err = jwt.NewParser().ParseUnverified(sr.AccessToken, &claims)
 	return Credentials{
-		AccessToken:  sr.AccessToken,
+		AccessToken:  cookieSessionMarker,
 		SessionToken: newSessionToken,
-	}, err
+	}, nil
 }
 
 // GetStreamPlaybackURL will fetch the playback URL for the given streamID.
