@@ -1,0 +1,49 @@
+name: Build Windows exe (v2.0.3 + patched client.go)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      # 1) Your fork's default branch: it holds the patched client.go you uploaded.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Keep the patched client.go
+        run: cp withny/api/client.go /tmp/client.go.patched
+
+      # 2) Switch the whole source tree to the official v2.0.3 tag.
+      - name: Checkout upstream tag v2.0.3
+        run: |
+          git fetch --depth 1 https://github.com/Darkness4/withny-dl.git refs/tags/v2.0.3:refs/tags/v2.0.3
+          git checkout -f v2.0.3
+          git log -1 --format='building commit %h from %cd'
+
+      # 3) Put the patched client.go on top of it.
+      - name: Apply patched client.go
+        run: |
+          cp /tmp/client.go.patched withny/api/client.go
+          grep -c cookie-session withny/api/client.go
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
+
+      - name: Build static Windows binary (same as make target-static-windows)
+        run: |
+          docker build \
+            --target export \
+            --output=type=local,dest=./target \
+            --build-arg VERSION=v2.0.3-session-fix \
+            -f Dockerfile.static-windows .
+          ls -la target
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: withny-dl-windows
+          path: target/*.exe
